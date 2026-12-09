@@ -1,0 +1,6 @@
+# Paksa line ending LF agar script shell/konfigurasi tetap jalan di container Linux
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.pdf binary
+*.parquet binary

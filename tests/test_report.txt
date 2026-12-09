@@ -1,0 +1,52 @@
+﻿=====================================================================
+ SMARTBUILDING IOT - LAPORAN PENGUJIAN OTOMATIS (6 ASPEK)
+ Waktu: 12/09/2026 22:50:59 | Skor: 21 / 21 PASS
+=====================================================================
+
+
+Category        TestCase                                              Expected                                        
+--------        --------                                              --------                                        
+Functional      All 17 Docker services running                        0 missing                                       
+Functional      FastAPI /health & DB connection                       status=healthy, db_user=readonly_user           
+Functional      Prometheus scrape targets                             All 6 targets UP                                
+Functional      Grafana server health                                 database=ok                                     
+Integration     Stream path: Simulator->MQTT->Kafka->Spark->Postgres  > 0 rows in realtime.sensor_agg_1m              
+Integration     Batch path: Lake/CSV/API->Airflow->Spark->Gold DWH    > 0 sensor & weather facts                      
+Integration     Serving path: DWH & Realtime -> FastAPI               5 rooms & hourly analytics > 0                  
+DataQuality     Zero out-of-range values in Gold Warehouse            0 anomalies                                     
+DataQuality     All dirty types detected & cleaned in batch DQ        6/6 rules caught dirty records                  
+DataQuality     Corrupt JSON routed to Kafka DLQ (sensor.dlq)         >= 1 corrupt message isolated                   
+Performance     Stream throughput & micro-batch duration              processed >= input & batch < 10000ms            
+Performance     End-to-end event-to-DB latency                        < 15 seconds                                    
+Performance     FastAPI /rooms/current response time (20 req)         avg < 200ms                                     
+FailureHandling Kafka outage -> Bridge buffer -> Auto-recovery        queue > 0 during outage, drains to 0 & resume...
+Security        FastAPI rejects request without X-API-Key             HTTP 401                                        
+Security        FastAPI rejects invalid X-API-Key                     HTTP 401                                        
+Security        PostgreSQL readonly_user blocked from write (DELETE)  permission denied                               
+Security        Mosquitto MQTT rejects anonymous publish              not authorised                                  
+Security        Mosquitto ACL blocks bridge user from publishing      Not authorized / publish denied                 
+Security        Network segmentation: simulator cannot reach postgres Connection/DNS failed                           
+Security        Credential hygiene: .env listed in .gitignore         .env in .gitignore                              
+
+
+
+=== SNAPSHOT RESOURCE CONTAINER (docker stats) ===
+NAME                CPU %     MEM USAGE / LIMIT     MEM %
+simulator           0.01%     13.59MiB / 15.18GiB   0.09%
+spark-stream        0.77%     1.047GiB / 15.18GiB   6.90%
+airflow-scheduler   1.78%     485.9MiB / 15.18GiB   3.13%
+spark-worker        0.32%     1.15GiB / 15.18GiB    7.57%
+airflow-webserver   0.11%     804.9MiB / 15.18GiB   5.18%
+grafana             0.04%     66.16MiB / 15.18GiB   0.43%
+spark-master        0.12%     268MiB / 15.18GiB     1.72%
+kafka-exporter      0.00%     10.33MiB / 15.18GiB   0.07%
+prometheus          0.00%     40MiB / 15.18GiB      0.26%
+api                 0.16%     39.2MiB / 15.18GiB    0.25%
+postgres-exporter   0.00%     8.699MiB / 15.18GiB   0.06%
+mqtt-kafka-bridge   0.05%     19.46MiB / 15.18GiB   0.13%
+kafka-ui            0.10%     382.5MiB / 15.18GiB   2.46%
+postgres            0.73%     85.21MiB / 15.18GiB   0.55%
+minio               0.05%     160.2MiB / 15.18GiB   1.03%
+kafka               1.89%     294.4MiB / 15.18GiB   1.89%
+mosquitto           0.04%     2.039MiB / 15.18GiB   0.01%
+

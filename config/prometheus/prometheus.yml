@@ -1,0 +1,28 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["prometheus:9090"]
+
+  - job_name: mqtt-kafka-bridge
+    static_configs:
+      - targets: ["mqtt-kafka-bridge:8000"]
+
+  - job_name: spark-stream
+    static_configs:
+      - targets: ["spark-stream:8000"]
+
+  - job_name: fastapi-serving
+    static_configs:
+      - targets: ["api:8000"]
+
+  - job_name: kafka
+    static_configs:
+      - targets: ["kafka-exporter:9308"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]

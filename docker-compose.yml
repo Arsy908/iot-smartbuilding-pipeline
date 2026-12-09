@@ -1,0 +1,574 @@
+# =============================================================================
+#  SmartBuilding IoT - End-to-End Data Engineering Pipeline
+#  Tahap 4: Full End-to-End Pipeline
+#    Ingestion : simulator -> mosquitto -> bridge -> kafka
+#    Processing: spark-stream (realtime) & airflow + spark batch_etl (historis + Open-Meteo)
+#    Storage   : minio/silo (raw/clean lake) & postgres (realtime + star schema DWH)
+#    Serving   : fastapi (X-API-Key) & grafana (auto-provisioned dashboards)
+#    Monitoring: prometheus + kafka-exporter + postgres-exporter
+# =============================================================================
+name: iot-pipeline
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+networks:
+  edge-net:   # jaringan "perangkat IoT" : simulator, mosquitto, bridge
+  core-net:   # jaringan inti data platform : kafka, spark, minio, postgres, dst.
+
+volumes:
+  mosquitto-data:
+  minio-data:
+  postgres-data:
+  spark-checkpoints:
+  airflow-logs:
+  prometheus-data:
+  grafana-data:
+
+x-airflow-common: &airflow-common
+  build: ./airflow
+  image: iot-airflow:2.10.4
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@postgres:5432/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-smartbuilding_iot_secret_key}
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    S3_ENDPOINT: http://minio:9000
+    S3_ACCESS_KEY: ${MINIO_ETL_ACCESS_KEY}
+    S3_SECRET_KEY: ${MINIO_ETL_SECRET_KEY}
+    PG_HOST: postgres
+    PG_PORT: "5432"
+    PG_DB: ${POSTGRES_DB}
+    PG_USER: etl_writer
+    PG_PASSWORD: ${PG_ETL_PASSWORD}
+    DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./spark/jobs:/opt/spark-apps:ro
+    - airflow-logs:/opt/airflow/logs
+  networks: [core-net]
+  logging: *default-logging
+
+services:
+  # ---------------------------------------------------------------------------
+  # MQTT broker (protokol ringan untuk perangkat IoT) - auth + ACL wajib
+  # ---------------------------------------------------------------------------
+  mosquitto:
+    image: eclipse-mosquitto:2.0.20
+    container_name: mosquitto
+    environment:
+      MQTT_DEVICE_USER: ${MQTT_DEVICE_USER}
+      MQTT_DEVICE_PASSWORD: ${MQTT_DEVICE_PASSWORD}
+      MQTT_BRIDGE_USER: ${MQTT_BRIDGE_USER}
+      MQTT_BRIDGE_PASSWORD: ${MQTT_BRIDGE_PASSWORD}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        # buat password file & ACL dari environment (tidak ada credential di repo)
+        mosquitto_passwd -b -c /mosquitto/data/passwd "$$MQTT_DEVICE_USER" "$$MQTT_DEVICE_PASSWORD"
+        mosquitto_passwd -b /mosquitto/data/passwd "$$MQTT_BRIDGE_USER" "$$MQTT_BRIDGE_PASSWORD"
+        printf 'user %s\ntopic write building/#\n\nuser %s\ntopic read building/#\n' "$$MQTT_DEVICE_USER" "$$MQTT_BRIDGE_USER" > /mosquitto/data/acl
+        chown mosquitto:mosquitto /mosquitto/data/passwd /mosquitto/data/acl
+        chmod 0700 /mosquitto/data/passwd /mosquitto/data/acl
+        exec mosquitto -c /mosquitto/config/mosquitto.conf
+    volumes:
+      - ./config/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+    ports:
+      - "127.0.0.1:1883:1883"
+    networks: [edge-net]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 1883 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Apache Kafka (mode KRaft, tanpa Zookeeper) - buffer stream yang durable
+  # ---------------------------------------------------------------------------
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: kafka
+    hostname: kafka
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: 168
+    ports:
+      - "127.0.0.1:29092:29092"
+    networks: [core-net]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+    logging: *default-logging
+
+  # Membuat topic secara eksplisit (auto-create dimatikan agar skema topic terkontrol)
+  kafka-init:
+    image: apache/kafka:3.9.0
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        T=/opt/kafka/bin/kafka-topics.sh
+        $$T --bootstrap-server kafka:9092 --create --if-not-exists --topic sensor.raw --partitions 3 --replication-factor 1
+        $$T --bootstrap-server kafka:9092 --create --if-not-exists --topic sensor.dlq --partitions 1 --replication-factor 1
+        $$T --bootstrap-server kafka:9092 --create --if-not-exists --topic sensor.alerts --partitions 1 --replication-factor 1
+        echo "Topics:"; $$T --bootstrap-server kafka:9092 --list
+    networks: [core-net]
+    restart: "no"
+
+  # UI untuk melihat topic & pesan Kafka (dilindungi login)
+  kafka-ui:
+    image: kafbat/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: iot-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      AUTH_TYPE: LOGIN_FORM
+      SPRING_SECURITY_USER_NAME: ${KAFKA_UI_USER}
+      SPRING_SECURITY_USER_PASSWORD: ${KAFKA_UI_PASSWORD}
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks: [core-net]
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Data Lake S3-compatible (raw / clean zone)
+  # Image resmi minio/minio sudah dihapus dari Docker Hub, sehingga dipakai
+  # Silo (pgsty/silo): fork komunitas MinIO, API & env var identik.
+  # ---------------------------------------------------------------------------
+  minio:
+    image: pgsty/silo:latest
+    container_name: minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio-data:/data
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    networks: [core-net]
+    restart: unless-stopped
+    logging: *default-logging
+
+  # Membuat bucket + user ETL dengan policy terbatas (least privilege)
+  minio-init:
+    image: pgsty/mc:latest
+    container_name: minio-init
+    depends_on:
+      minio:
+        condition: service_started
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_ETL_ACCESS_KEY: ${MINIO_ETL_ACCESS_KEY}
+      MINIO_ETL_SECRET_KEY: ${MINIO_ETL_SECRET_KEY}
+    volumes:
+      - ./config/minio/etl-policy.json:/policies/etl-policy.json:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        MC=$$(command -v mc || command -v mcli)
+        echo "Menggunakan client: $$MC"
+        # tunggu sampai object storage siap
+        until $$MC alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"; do
+          echo "Object storage belum siap, retry 3 detik..."; sleep 3
+        done
+        set -e
+        $$MC mb --ignore-existing local/iot-raw
+        $$MC mb --ignore-existing local/iot-clean
+        $$MC admin policy create local etl-policy /policies/etl-policy.json || true
+        $$MC admin user add local "$$MINIO_ETL_ACCESS_KEY" "$$MINIO_ETL_SECRET_KEY" || true
+        $$MC admin policy attach local etl-policy --user "$$MINIO_ETL_ACCESS_KEY" || true
+        echo "Buckets:"; $$MC ls local
+    networks: [core-net]
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL - realtime serving tables + data warehouse (star schema)
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    container_name: postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      PG_ETL_PASSWORD: ${PG_ETL_PASSWORD}
+      PG_READONLY_PASSWORD: ${PG_READONLY_PASSWORD}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./sql/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks: [core-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Data source: simulator 20 sensor IoT (publish ke MQTT)
+  # ---------------------------------------------------------------------------
+  simulator:
+    build: ./services/simulator
+    container_name: simulator
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: 1883
+      MQTT_USER: ${MQTT_DEVICE_USER}
+      MQTT_PASSWORD: ${MQTT_DEVICE_PASSWORD}
+      PUBLISH_INTERVAL_SEC: ${PUBLISH_INTERVAL_SEC:-2}
+      DIRTY_MISSING_RATE: "0.03"
+      DIRTY_DUPLICATE_RATE: "0.02"
+      DIRTY_OUT_OF_RANGE_RATE: "0.01"
+      DIRTY_BAD_TIMESTAMP_RATE: "0.01"
+      DIRTY_SCHEMA_RATE: "0.005"
+      DIRTY_CORRUPT_RATE: "0.002"
+      OFFLINE_RATE: "0.0005"
+      ANOMALY_ROOM: ${ANOMALY_ROOM:-}
+    networks: [edge-net]
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Bridge MQTT -> Kafka (+ Prometheus metrics di :8000)
+  # ---------------------------------------------------------------------------
+  mqtt-kafka-bridge:
+    build: ./services/mqtt-kafka-bridge
+    container_name: mqtt-kafka-bridge
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: 1883
+      MQTT_USER: ${MQTT_BRIDGE_USER}
+      MQTT_PASSWORD: ${MQTT_BRIDGE_PASSWORD}
+      MQTT_TOPIC: building/#
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC_RAW: sensor.raw
+      KAFKA_TOPIC_DLQ: sensor.dlq
+      METRICS_PORT: 8000
+    ports:
+      - "127.0.0.1:8001:8000"
+    networks: [edge-net, core-net]
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Apache Spark Standalone Cluster (Master + Worker)
+  # Dipakai bersama oleh stream processing (Tahap 2) dan batch ETL (Tahap 3)
+  # ---------------------------------------------------------------------------
+  spark-master:
+    build: ./spark
+    image: iot-spark:3.5.3
+    container_name: spark-master
+    hostname: spark-master
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.master.Master
+      - --host
+      - spark-master
+      - --port
+      - "7077"
+      - --webui-port
+      - "8080"
+    environment:
+      SPARK_DAEMON_MEMORY: 256m
+      SPARK_NO_DAEMONIZE: "true"
+    ports:
+      - "127.0.0.1:8081:8080"
+    networks: [core-net]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8080', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    restart: unless-stopped
+    logging: *default-logging
+
+  spark-worker:
+    build: ./spark
+    image: iot-spark:3.5.3
+    container_name: spark-worker
+    hostname: spark-worker
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - spark://spark-master:7077
+      - --cores
+      - "4"
+      - --memory
+      - 2g
+      - --webui-port
+      - "8081"
+    environment:
+      SPARK_DAEMON_MEMORY: 256m
+      SPARK_NO_DAEMONIZE: "true"
+    volumes:
+      - ./spark/jobs:/opt/spark-apps:ro
+      - spark-checkpoints:/opt/spark/checkpoints
+    networks: [core-net]
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Spark Structured Streaming Driver
+  #   Q1: sensor.raw -> s3a://iot-raw/sensor/ (Bronze Parquet)
+  #   Q2: cleaning + dedup + window 1m -> realtime.sensor_agg_1m & alerts
+  #   Q3: data quality monitor -> ops.dq_report & s3a://iot-raw/rejected/
+  # ---------------------------------------------------------------------------
+  spark-stream:
+    build: ./spark
+    image: iot-spark:3.5.3
+    container_name: spark-stream
+    hostname: spark-stream
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      spark-worker:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - spark://spark-master:7077
+      - --conf
+      - spark.driver.host=spark-stream
+      - --conf
+      - spark.driver.port=7078
+      - --conf
+      - spark.blockManager.port=7079
+      - --total-executor-cores
+      - "2"
+      - --executor-memory
+      - 768m
+      - --driver-memory
+      - 512m
+      - --py-files
+      - /opt/spark-apps/common.py
+      - /opt/spark-apps/stream_processor.py
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: ${MINIO_ETL_ACCESS_KEY}
+      S3_SECRET_KEY: ${MINIO_ETL_SECRET_KEY}
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: ${POSTGRES_DB}
+      PG_USER: etl_writer
+      PG_PASSWORD: ${PG_ETL_PASSWORD}
+    volumes:
+      - ./spark/jobs:/opt/spark-apps:ro
+      - spark-checkpoints:/opt/spark/checkpoints
+    ports:
+      - "127.0.0.1:8082:4040"   # Spark Driver UI
+      - "127.0.0.1:8002:8000"   # Prometheus metrics streaming
+    networks: [core-net]
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Apache Airflow 2.10 (LocalExecutor) - Workflow Orchestration (Tahap 3)
+  # ---------------------------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        airflow db migrate
+        airflow users create \
+          --username "${AIRFLOW_ADMIN_USER:-admin}" \
+          --password "${AIRFLOW_ADMIN_PASSWORD:-admin123}" \
+          --firstname Admin \
+          --lastname PID \
+          --role Admin \
+          --email admin@smartbuilding.local || true
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    hostname: airflow-webserver
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    command: webserver
+    ports:
+      - "127.0.0.1:8088:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    hostname: airflow-scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      spark-master:
+        condition: service_healthy
+    command: scheduler
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # FastAPI Data Serving Layer (Tahap 4) - readonly DB + X-API-Key auth
+  # ---------------------------------------------------------------------------
+  api:
+    build: ./services/api
+    container_name: api
+    hostname: api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      API_KEY: ${API_KEY:-dev_iot_api_key_change_me}
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: ${POSTGRES_DB}
+      PG_USER: readonly_user
+      PG_PASSWORD: ${PG_READONLY_PASSWORD}
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks: [core-net]
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Monitoring Exporters + Prometheus + Grafana (Tahap 4)
+  # ---------------------------------------------------------------------------
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.8.0
+    container_name: kafka-exporter
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command: ["--kafka.server=kafka:9092"]
+    networks: [core-net]
+    restart: unless-stopped
+    logging: *default-logging
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    container_name: postgres-exporter
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATA_SOURCE_URI: postgres:5432/${POSTGRES_DB}?sslmode=disable
+      DATA_SOURCE_USER: readonly_user
+      DATA_SOURCE_PASS: ${PG_READONLY_PASSWORD}
+    networks: [core-net]
+    restart: unless-stopped
+    logging: *default-logging
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks: [core-net]
+    restart: unless-stopped
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    container_name: grafana
+    depends_on:
+      postgres:
+        condition: service_healthy
+      prometheus:
+        condition: service_started
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin123}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      POSTGRES_DB: ${POSTGRES_DB}
+      PG_READONLY_PASSWORD: ${PG_READONLY_PASSWORD}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks: [core-net]
+    restart: unless-stopped
+    logging: *default-logging

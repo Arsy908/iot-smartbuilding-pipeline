@@ -1,0 +1,239 @@
+{
+  "uid": "iot-building-monitoring",
+  "title": "SmartBuilding IoT - Monitoring & Analytics",
+  "tags": ["iot", "smartbuilding", "realtime", "dwh"],
+  "timezone": "Asia/Jakarta",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Active Sensors (5m)",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(DISTINCT sensor_id) AS active_sensors FROM realtime.sensor_agg_1m WHERE window_start >= now() - INTERVAL '5 minutes'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 15 },
+              { "color": "green", "value": 18 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Avg Building Temp (5m)",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT ROUND(AVG(avg_temperature)::numeric, 2)::float AS avg_temp FROM realtime.sensor_agg_1m WHERE window_start >= now() - INTERVAL '5 minutes'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 28 },
+              { "color": "red", "value": 31 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Peak CO2 (5m)",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT ROUND(MAX(max_co2)::numeric, 1)::float AS peak_co2 FROM realtime.sensor_agg_1m WHERE window_start >= now() - INTERVAL '5 minutes'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ppm",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1000 },
+              { "color": "red", "value": 1500 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Alerts (Last 1h)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS alerts_1h FROM realtime.alerts WHERE window_start >= now() - INTERVAL '1 hour'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 5 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Real-time Suhu per Ruangan (Stream 1m Window)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT a.window_start AS time, l.room_name AS metric, AVG(a.avg_temperature)::float AS value FROM realtime.sensor_agg_1m a JOIN dwh.dim_location l ON a.room_id = l.room_id WHERE $__timeFilter(a.window_start) GROUP BY 1, 2 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "celsius", "custom": { "lineWidth": 2, "fillOpacity": 10 } }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Real-time CO2 per Ruangan (Threshold Warning 1000 / Critical 1500 ppm)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT a.window_start AS time, l.room_name AS metric, AVG(a.avg_co2)::float AS value FROM realtime.sensor_agg_1m a JOIN dwh.dim_location l ON a.room_id = l.room_id WHERE $__timeFilter(a.window_start) GROUP BY 1, 2 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ppm",
+          "custom": { "lineWidth": 2, "fillOpacity": 10, "thresholdsStyle": { "mode": "line" } },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1000 },
+              { "color": "red", "value": 1500 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Historis 7 Hari: Suhu Indoor vs Outdoor Malang (Gold DWH + Open-Meteo)",
+      "timeFrom": "7d",
+      "gridPos": { "h": 8, "w": 14, "x": 0, "y": 12 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT (t.ts_hour AT TIME ZONE 'Asia/Jakarta') AS time, l.room_name AS metric, AVG(f.avg_temperature)::float AS value FROM dwh.fact_sensor_hourly f JOIN dwh.dim_time t ON f.time_key = t.time_key JOIN dwh.dim_location l ON f.location_key = l.location_key WHERE t.ts_hour >= (now() AT TIME ZONE 'Asia/Jakarta') - INTERVAL '7 days' GROUP BY 1, 2 UNION ALL SELECT (t.ts_hour AT TIME ZONE 'Asia/Jakarta') AS time, 'Outdoor Malang (Open-Meteo)' AS metric, w.outdoor_temp::float AS value FROM dwh.fact_weather_hourly w JOIN dwh.dim_time t ON w.time_key = t.time_key WHERE t.ts_hour >= (now() AT TIME ZONE 'Asia/Jakarta') - INTERVAL '7 days' ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "celsius", "custom": { "lineWidth": 2, "fillOpacity": 5 } }
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Historis 7 Hari: Rata-rata CO2 per Ruangan (Gold DWH)",
+      "timeFrom": "7d",
+      "gridPos": { "h": 8, "w": 10, "x": 14, "y": 12 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT (t.ts_hour AT TIME ZONE 'Asia/Jakarta') AS time, l.room_name AS metric, AVG(f.avg_co2)::float AS value FROM dwh.fact_sensor_hourly f JOIN dwh.dim_time t ON f.time_key = t.time_key JOIN dwh.dim_location l ON f.location_key = l.location_key WHERE t.ts_hour >= (now() AT TIME ZONE 'Asia/Jakarta') - INTERVAL '7 days' GROUP BY 1, 2 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "ppm", "custom": { "lineWidth": 2, "fillOpacity": 8 } }
+      }
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "title": "Alert Real-time Terbaru",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 20 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT a.window_start AS waktu, a.room_id, l.room_name, a.sensor_id, a.metric, a.value, a.threshold, a.severity FROM realtime.alerts a LEFT JOIN dwh.dim_location l ON a.room_id = l.room_id ORDER BY a.window_start DESC, a.alert_id DESC LIMIT 20"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "title": "Ringkasan Kualitas Lingkungan per Ruangan (7 Hari, Jam Kantor vs Non-Kantor)",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 20 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT l.room_name AS ruangan, CASE WHEN t.is_office_hour THEN 'Jam Kantor' ELSE 'Luar Jam Kantor' END AS periode, ROUND(AVG(f.avg_temperature)::numeric, 2) AS avg_temp_c, ROUND(AVG(f.avg_humidity)::numeric, 1) AS avg_hum_pct, ROUND(AVG(f.avg_co2)::numeric, 0) AS avg_co2_ppm, ROUND(AVG(f.avg_pm25)::numeric, 1) AS avg_pm25, SUM(f.n_readings) AS readings FROM dwh.fact_sensor_hourly f JOIN dwh.dim_time t ON f.time_key = t.time_key JOIN dwh.dim_location l ON f.location_key = l.location_key WHERE t.ts_hour >= (now() AT TIME ZONE 'Asia/Jakarta') - INTERVAL '7 days' GROUP BY l.room_id, l.room_name, t.is_office_hour ORDER BY l.room_id, t.is_office_hour DESC"
+        }
+      ]
+    }
+  ]
+}

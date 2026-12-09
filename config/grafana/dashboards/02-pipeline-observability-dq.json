@@ -1,0 +1,170 @@
+{
+  "uid": "pipeline-observability-dq",
+  "title": "Pipeline Observability & Data Quality",
+  "tags": ["observability", "prometheus", "dq", "ops"],
+  "timezone": "Asia/Jakarta",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "MQTT Bridge Connected",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus_iot" },
+      "targets": [{ "refId": "A", "expr": "bridge_mqtt_connected" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DISCONNECTED", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+          ]
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Spark Active Queries",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus_iot" },
+      "targets": [{ "refId": "A", "expr": "sum(stream_query_active)" }],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 2 },
+              { "color": "green", "value": 3 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Event-to-DB Latency",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus_iot" },
+      "targets": [{ "refId": "A", "expr": "stream_event_to_db_latency_seconds" }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 15 },
+              { "color": "red", "value": 30 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Total DLQ Messages (Corrupt)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus_iot" },
+      "targets": [{ "refId": "A", "expr": "sum(bridge_dlq_messages_total) or vector(0)" }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "yellow", "value": 100 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Throughput Pipeline (msg/sec): MQTT Bridge vs Spark Stream",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus_iot" },
+      "targets": [
+        { "refId": "A", "expr": "rate(bridge_mqtt_messages_received_total[1m])", "legendFormat": "MQTT Received/s" },
+        { "refId": "B", "expr": "rate(bridge_kafka_messages_delivered_total{topic=\"sensor.raw\"}[1m])", "legendFormat": "Kafka sensor.raw/s" },
+        { "refId": "C", "expr": "stream_input_rows_per_second{query=\"agg_1m_to_postgres\"}", "legendFormat": "Spark Input/s (agg_1m)" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops", "custom": { "lineWidth": 2, "fillOpacity": 10 } } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Spark Micro-Batch Duration (ms) & Bridge Buffer Queue",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus_iot" },
+      "targets": [
+        { "refId": "A", "expr": "stream_batch_duration_ms", "legendFormat": "Batch ms ({{query}})" },
+        { "refId": "B", "expr": "bridge_producer_queue_length", "legendFormat": "Bridge Buffer Queue" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ms", "custom": { "lineWidth": 2, "fillOpacity": 8 } } }
+    },
+    {
+      "id": 7,
+      "type": "bargauge",
+      "title": "Data Quality Pass Rate Terbaru (Batch & Stream)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY layer, dataset, rule_name ORDER BY id DESC) AS rn FROM ops.dq_report) SELECT (layer || ' | ' || dataset || ' | ' || rule_name) AS metric, (pass_rate * 100)::float AS pass_pct FROM ranked WHERE rn = 1 ORDER BY layer, dataset, rule_name"
+        }
+      ],
+      "options": { "orientation": "horizontal", "displayMode": "gradient" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 80,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 90 },
+              { "color": "green", "value": 95 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Service Memory Usage (RSS) & FastAPI Request Rate",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "prometheus_iot" },
+      "targets": [
+        { "refId": "A", "expr": "process_resident_memory_bytes / 1024 / 1024", "legendFormat": "Memory MB ({{job}})" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "decmbytes", "custom": { "lineWidth": 2, "fillOpacity": 10 } } }
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "title": "Riwayat Eksekusi & Audit Pipeline (ops.pipeline_runs)",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 20 },
+      "datasource": { "type": "postgres", "uid": "postgres_iot" },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT started_at AS waktu, pipeline, task, status, rows_in, rows_out, message FROM ops.pipeline_runs ORDER BY id DESC LIMIT 20"
+        }
+      ]
+    }
+  ]
+}
